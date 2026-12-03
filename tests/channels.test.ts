@@ -295,6 +295,22 @@ test('Discord preserves delivery IDs, disables mentions, binds destinations and 
       assert.ok(content.length <= 2000);
       assert.equal((content.match(/```/g) ?? []).length % 2, 0);
     }
+    assert.equal(
+      f.transport.canDeliverLiteral!({
+        channelId: 'discord',
+        text: 'Keep this instruction verbatim.',
+        literal: 'this instruction',
+      }),
+      true,
+    );
+    assert.equal(
+      f.transport.canDeliverLiteral!({
+        channelId: 'discord',
+        text: 'x'.repeat(2500),
+        literal: 'x'.repeat(2200),
+      }),
+      false,
+    );
     const sent = f.calls.length;
     f.setRecipient('100000000000000099');
     await assert.rejects(f.transport.post(input), /not the owner/);

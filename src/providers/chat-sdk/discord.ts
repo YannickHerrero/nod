@@ -45,6 +45,8 @@ function discordParts(text: string): string[] {
       const newline = rest.lastIndexOf('\n', end);
       if (newline > end / 2) end = newline + 1;
       if (/[\uD800-\uDBFF]/.test(rest[end - 1] ?? '')) end--;
+      const marker = rest.lastIndexOf('```', end - 1);
+      if (marker >= 0 && marker + 3 > end) end = marker;
     }
     const chunk = rest.slice(0, end);
     if ((chunk.match(/```/g)?.length ?? 0) % 2) fence = !fence;
@@ -525,9 +527,13 @@ export function createDiscordTransport(options: {
       input.signal?.throwIfAborted();
       const target = await destination(input);
       if (input.reaction === null) {
-        const message = await target.messages.fetch(input.messageId);
-        for (const reaction of message.reactions.cache.values())
-          if (reaction.me) await reaction.users.remove(client!.user!.id);
+        try {
+          const message = await target.messages.fetch(input.messageId);
+          for (const reaction of message.reactions.cache.values())
+            if (reaction.me) await reaction.users.remove(client!.user!.id);
+        } catch (error) {
+          throw failure(error, 'reaction removal');
+        }
         return 'sent';
       }
       await api(
