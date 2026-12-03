@@ -14036,7 +14036,7 @@ test('compatible servers offer the effort levels they publish for each model', a
   );
 });
 
-test('Bifrost models take prices from the Bifrost price sheet for their own provider', async () => {
+test('Bifrost models take prices from the Bifrost price sheet under Bifrost provider names', async () => {
   const price = (provider: string, input: number) => ({
     provider,
     input_cost_per_token: input,
@@ -14048,6 +14048,8 @@ test('Bifrost models take prices from the Bifrost price sheet for their own prov
     'claude-fable-5': price('anthropic', 1e-5),
     'openrouter/anthropic/claude-fable-5': price('openrouter', 2e-5),
     'gpt-4o': price('openai', 3e-6),
+    'vertex_ai/gemini-4-neon': price('vertex_ai', 4e-6),
+    'us.anthropic.claude-fable-5': price('bedrock_mantle', 5e-6),
   };
   const fetch = async (input: string | URL | Request) => {
     const url = new URL(new Request(input).url);
@@ -14059,6 +14061,8 @@ test('Bifrost models take prices from the Bifrost price sheet for their own prov
         'openrouter/anthropic/claude-fable-5',
         'azure/gpt-4o',
         'ollama/llama3',
+        'vertex/gemini-4-neon',
+        'bedrock/us.anthropic.claude-fable-5',
       ].map((id) => ({ id, context_window: 200000 })),
     });
   };
@@ -14080,9 +14084,11 @@ test('Bifrost models take prices from the Bifrost price sheet for their own prov
     'openrouter/anthropic/claude-fable-5': [20, true],
     'azure/gpt-4o': [0, false],
     'ollama/llama3': [0, false],
+    'vertex/gemini-4-neon': [4, true],
+    'bedrock/us.anthropic.claude-fable-5': [5, true],
   });
   sheet = '<html>';
-  assert.deepEqual(Object.values(await costs()), Array(4).fill([0, false]));
+  assert.deepEqual(Object.values(await costs()), Array(6).fill([0, false]));
 });
 
 test('new and saved Ollama models keep the effort value the server reads', async (t) => {

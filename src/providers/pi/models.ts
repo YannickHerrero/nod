@@ -108,12 +108,47 @@ const bifrostPriceSchema = z.object({
   supports_vision: z.boolean().nullish(),
 });
 
-function bifrostPrice(sheet: Record<string, unknown>, id: string) {
-  const exact = bifrostPriceSchema.safeParse(sheet[id]).data;
-  if (exact) return exact;
+type BifrostPrice = z.infer<typeof bifrostPriceSchema>;
+
+function bifrostProvider(name: string) {
+  if (name.includes('together')) return 'together_ai';
+  if (name.includes('vertex_ai') || name === 'google-vertex') return 'vertex';
+  return (
+    (
+      [
+        ['bedrock', 'bedrock'],
+        ['cohere', 'cohere'],
+        ['runwayml', 'runway'],
+        ['fireworks_ai', 'fireworks'],
+        ['github_copilot', 'github-copilot'],
+      ] as const
+    ).find(([part]) => name.includes(part))?.[1] ?? name
+  );
+}
+
+function bifrostPriceIndex(sheet: Record<string, unknown>) {
+  const prices = Object.entries(sheet).flatMap(([key, value]) => {
+    const price = bifrostPriceSchema.safeParse(value).data;
+    return price ? [[key, price] as const] : [];
+  });
+  const index = new Map<string, BifrostPrice>(prices);
+  for (const [key, price] of prices) {
+    if (!price.provider) continue;
+    const name = key.startsWith(`${price.provider}/`) ? key.slice(price.provider.length + 1) : key;
+    const named = `${bifrostProvider(price.provider)}/${name}`;
+    if (!index.has(named)) index.set(named, price);
+  }
+  return index;
+}
+
+function bifrostPrice(index: Map<string, BifrostPrice>, id: string) {
   const slash = id.indexOf('/');
-  const bare = bifrostPriceSchema.safeParse(sheet[id.slice(slash + 1)]).data;
-  return slash > 0 && bare?.provider === id.slice(0, slash) ? bare : undefined;
+  return (
+    index.get(id) ??
+    (slash > 0
+      ? index.get(`${bifrostProvider(id.slice(0, slash))}/${id.slice(slash + 1)}`)
+      : undefined)
+  );
 }
 
 const registration = 'dynamic_agent_client';
@@ -306,17 +341,19 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
       ? { Authorization: `Bearer ${credential.key}` }
       : {};
     const secrets = [credential.url, credential.key ?? ''];
-    const pendingPrices: Promise<Record<string, unknown>> =
+    const pendingPrices: Promise<Map<string, BifrostPrice>> =
       provider === 'bifrost'
         ? request(bifrostPrices, { redirect: 'error', signal: AbortSignal.timeout(30000) })
             .then(async (response) => {
               const text = response.ok ? await response.text() : '';
-              return text.length > bifrostPriceBytes
-                ? {}
-                : z.record(z.string(), z.unknown()).parse(JSON.parse(text));
+              return bifrostPriceIndex(
+                text.length > bifrostPriceBytes
+                  ? {}
+                  : z.record(z.string(), z.unknown()).parse(JSON.parse(text)),
+              );
             })
-            .catch(() => ({}))
-        : Promise.resolve({});
+            .catch(() => new Map())
+        : Promise.resolve(new Map());
     const failures: ModelCatalogFailure[] = [];
     let found: { url: string; data: unknown[] } | undefined;
     for (const url of credential.url.endsWith('/v1')
