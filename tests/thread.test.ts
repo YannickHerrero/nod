@@ -12228,6 +12228,63 @@ test(
         },
       );
       await t.test(
+        'background work does not see a chat request while the task it started is running',
+        async () => {
+          const request = `Handed-off request fixture ${randomUUID()}`;
+          const ack = 'Starting the handed-off fixture work.';
+          const event = `handed-off-event-${randomUUID()}`;
+          const original = dependencies.runTurn;
+          block(request);
+          dependencies.runTurn = async (context) => {
+            if (context.prompt === request && context.sessionId === context.threadId) {
+              runs.push(context);
+              await context.task!({
+                action: 'start',
+                title: 'Synthetic handed-off work',
+                message: ack,
+                doneWhen: 'Synthetic handed-off work is done',
+                now: 'Working',
+              });
+              return { status: 'succeeded' };
+            }
+            if (context.prompt === event) {
+              runs.push(context);
+              return { status: 'succeeded' };
+            }
+            return original(context);
+          };
+          const seen = (turnId: string) => {
+            const context = ran(turnId)!;
+            return JSON.stringify([context.history, context.conversationLanguage]);
+          };
+          try {
+            const chat = await thread.submitUserMessage(request, [], { channel: 'web' });
+            await waitFor(settled(chat.turnId));
+            assert.equal(await turnStatus(chat.turnId), 'succeeded');
+            const task = (
+              await db.pool.query<{ id: string }>(
+                "SELECT id FROM turns WHERE parent_turn_id=$1 AND source='task'",
+                [chat.turnId],
+              )
+            ).rows[0]!.id;
+            await waitFor(() => Boolean(ran(task)));
+            const during = await thread.enqueueTurn(event, { source: 'event', background: true });
+            await waitFor(settled(during));
+            assert.equal(await turnStatus(task), 'running');
+            assert.ok(!seen(during).includes(request));
+            assert.ok(!seen(during).includes(ack));
+            release(request);
+            await waitFor(settled(task));
+            const after = await thread.enqueueTurn(event, { source: 'event', background: true });
+            await waitFor(settled(after));
+            assert.ok(seen(after).includes(request));
+          } finally {
+            release(request);
+            dependencies.runTurn = original;
+          }
+        },
+      );
+      await t.test(
         'task Stop and reset release a blocked publication without crossing its scope',
         async (t) => {
           const previousRun = dependencies.runTurn;
