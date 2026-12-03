@@ -33,7 +33,7 @@ const fileLimit = 10 * 1024 * 1024;
 const snowflake = /^[1-9]\d{16,19}$/;
 const pairingCommand = /^\/pair ([A-Za-z0-9_-]{32})$/;
 
-export function discordParts(text: string): string[] {
+function discordParts(text: string): string[] {
   const parts: string[] = [];
   let rest = text;
   let fence = false;
@@ -158,11 +158,17 @@ export function createDiscordTransport(options: {
     handlers.add(task);
   }
   function authorized(senderId: string) {
-    return !closed && senderId === owner && channel.status === 'configured';
+    return (
+      !closed &&
+      client?.user?.id === options.accountId &&
+      senderId === owner &&
+      channel.status === 'configured'
+    );
   }
   async function incoming(message: Message) {
     if (
       closed ||
+      client?.user?.id !== options.accountId ||
       message.channel.type !== ChannelType.DM ||
       message.author.bot ||
       message.webhookId
@@ -303,8 +309,9 @@ export function createDiscordTransport(options: {
     client.on(Events.ClientReady, () => {
       if (closed) return;
       if (client.user?.id !== options.accountId) {
+        channel.available = false;
         channel.error = 'Discord bot identity does not match the application ID.';
-        client.destroy();
+        void client.destroy();
         return;
       }
       channel.available = true;
@@ -347,6 +354,7 @@ export function createDiscordTransport(options: {
       !client ||
       !channel.available ||
       channel.status !== 'configured' ||
+      client.user?.id !== options.accountId ||
       input.accountId !== options.accountId ||
       !snowflake.test(input.threadId)
     )
@@ -360,6 +368,12 @@ export function createDiscordTransport(options: {
   }
   return {
     channels: [channel],
+    canDeliverLiteral(input) {
+      return (
+        input.channelId === 'discord' &&
+        discordParts(input.text).some((part) => part.includes(input.literal))
+      );
+    },
     onInput(next) {
       listener = next;
     },
@@ -380,7 +394,9 @@ export function createDiscordTransport(options: {
       if (!starting) {
         starting = client
           .login(options.token)
-          .then(() => {})
+          .then(async () => {
+            if (closed) await client.destroy();
+          })
           .catch((error: unknown) => {
             if (!closed) {
               channel.available = false;
@@ -535,6 +551,7 @@ export function createDiscordTransport(options: {
       pending.length = 0;
       channel.available = false;
       await client?.destroy();
+      await starting;
       await Promise.allSettled([...handlers]);
     },
   };

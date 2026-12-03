@@ -399,6 +399,82 @@ test('Discord bounds its queue and retains failed intake for durable deduplicati
   }
 });
 
+test('Discord reactions accept only owner Unicode reactions and send through the owner DM', async () => {
+  const f = discordFixture();
+  const reactions: InboundReaction[] = [];
+  const accept = async () => {};
+  const react = async (event: InboundReaction) => {
+    reactions.push(event);
+  };
+  try {
+    await f.transport.poll!(accept, undefined, react);
+    const event = {
+      message: { id: '100000000000000010', channel: { type: ChannelType.DM } },
+      emoji: { id: null, name: '👍' },
+    };
+    f.client.emit(Events.MessageReactionAdd, event, { id: discordOwner, bot: false });
+    f.client.emit(Events.MessageReactionRemove, event, { id: discordOwner, bot: false });
+    f.client.emit(Events.MessageReactionAdd, event, { id: '100000000000000099', bot: false });
+    f.client.emit(
+      Events.MessageReactionAdd,
+      { ...event, emoji: { id: 'custom-emoji', name: 'custom' } },
+      { id: discordOwner, bot: false },
+    );
+    await f.transport.poll!(accept, undefined, react);
+    assert.deepEqual(
+      reactions.map((reaction) => reaction.reaction),
+      ['👍', null],
+    );
+    const result = await f.transport.react!({
+      channelId: 'discord',
+      accountId: discordBot,
+      threadId: discordDM,
+      messageId: event.message.id,
+      reaction: '👍',
+    });
+    assert.equal(result, 'sent');
+    assert.ok(f.calls[0]!.path.includes(encodeURIComponent('👍')));
+    f.setRecipient('100000000000000099');
+    await assert.rejects(
+      f.transport.react!({
+        channelId: 'discord',
+        accountId: discordBot,
+        threadId: discordDM,
+        messageId: event.message.id,
+        reaction: '👍',
+      }),
+      /not the owner/,
+    );
+    assert.equal(f.calls.length, 1);
+  } finally {
+    await f.transport.close();
+  }
+});
+
+test('Discord closing waits for a pending login and never reopens intake', async () => {
+  const f = discordFixture();
+  let finish = () => {};
+  const login = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  f.client.login = async () => {
+    await login;
+    f.client.emit(Events.ClientReady);
+    return 'synthetic';
+  };
+  await f.transport.poll!(async () => {});
+  let finished = false;
+  const closed = f.transport.close().then(() => {
+    finished = true;
+  });
+  await Promise.resolve();
+  assert.equal(finished, false);
+  finish();
+  await closed;
+  assert.equal(f.destroyed(), true);
+  assert.equal(f.transport.channels[0]!.available, false);
+});
+
 test('combined transports preserve the optional QR pairing contract', async () => {
   const f = discordFixture();
   const transport = combineMessagingTransports(f.transport);
