@@ -226,9 +226,11 @@ export function backgroundVisibilitySql(sessionParam: string, boundary = 'bounda
     OR m.id=${boundary}.message_id
     OR u.id=${boundary}.parent_turn_id
     OR (u.status IN ('succeeded','failed','cancelled') AND u.finished_at <= ${boundary}.at
-      AND NOT EXISTS (SELECT 1 FROM turns w WHERE w.owner_id=u.owner_id AND w.parent_turn_id=u.id
-        AND w.session_id IS DISTINCT FROM ${sessionParam} AND w.created_at <= ${boundary}.at
-        AND (w.finished_at IS NULL OR w.finished_at > ${boundary}.at)))))`;
+      AND NOT EXISTS (SELECT 1 FROM turns c JOIN turns w ON w.owner_id=c.owner_id AND w.session_id=c.session_id
+        WHERE c.owner_id=u.owner_id AND c.parent_turn_id=u.id
+          AND c.session_id IS DISTINCT FROM u.session_id AND c.session_id IS DISTINCT FROM ${sessionParam}
+          AND w.created_at <= ${boundary}.at AND (w.start_after IS NULL OR w.start_after <= ${boundary}.at)
+          AND (w.finished_at IS NULL OR w.finished_at > ${boundary}.at)))))`;
 }
 
 export async function loadConversationLanguage(

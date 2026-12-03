@@ -12232,9 +12232,11 @@ test(
         async () => {
           const request = `Handed-off request fixture ${randomUUID()}`;
           const ack = 'Starting the handed-off fixture work.';
+          const resumed = `Handed-off resume fixture ${randomUUID()}`;
           const event = `handed-off-event-${randomUUID()}`;
           const original = dependencies.runTurn;
           block(request);
+          block(resumed);
           dependencies.runTurn = async (context) => {
             if (context.prompt === request && context.sessionId === context.threadId) {
               runs.push(context);
@@ -12251,9 +12253,21 @@ test(
               runs.push(context);
               return { status: 'succeeded' };
             }
+            if (context.prompt === request) {
+              runs.push(context);
+              await waiting.get(request);
+              return { status: 'waiting_user', message: 'Which synthetic calendar should I use?' };
+            }
+            if (context.prompt.startsWith(resumed)) {
+              runs.push(context);
+              await waiting.get(resumed);
+              return { status: 'succeeded' };
+            }
             return original(context);
           };
-          const seen = (turnId: string) => {
+          const eventContext = async () => {
+            const turnId = await thread.enqueueTurn(event, { source: 'event', background: true });
+            await waitFor(settled(turnId));
             const context = ran(turnId)!;
             return JSON.stringify([context.history, context.conversationLanguage]);
           };
@@ -12268,18 +12282,27 @@ test(
               )
             ).rows[0]!.id;
             await waitFor(() => Boolean(ran(task)));
-            const during = await thread.enqueueTurn(event, { source: 'event', background: true });
-            await waitFor(settled(during));
+            const during = await eventContext();
             assert.equal(await turnStatus(task), 'running');
-            assert.ok(!seen(during).includes(request));
-            assert.ok(!seen(during).includes(ack));
+            assert.ok(!during.includes(request));
+            assert.ok(!during.includes(ack));
             release(request);
             await waitFor(settled(task));
-            const after = await thread.enqueueTurn(event, { source: 'event', background: true });
-            await waitFor(settled(after));
-            assert.ok(seen(after).includes(request));
+            assert.equal(await turnStatus(task), 'waiting');
+            await thread.resumeAfterPayment(task, resumed);
+            const resume = (
+              await db.pool.query<{ id: string }>('SELECT id FROM turns WHERE source_id=$1', [
+                `credentials:${task}`,
+              ])
+            ).rows[0]!.id;
+            await waitFor(() => Boolean(ran(resume)));
+            assert.ok(!(await eventContext()).includes(request));
+            release(resumed);
+            await waitFor(settled(resume));
+            assert.ok((await eventContext()).includes(request));
           } finally {
             release(request);
+            release(resumed);
             dependencies.runTurn = original;
           }
         },
