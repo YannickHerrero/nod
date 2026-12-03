@@ -425,18 +425,40 @@ test('Discord reactions accept only owner Unicode reactions and send through the
   try {
     await f.transport.poll!(accept, undefined, react);
     const event = {
-      message: { id: '100000000000000010', channel: { type: ChannelType.DM } },
+      message_id: '100000000000000010',
+      channel_id: discordDM,
+      user_id: discordOwner,
       emoji: { id: null, name: '👍' },
     };
-    f.client.emit(Events.MessageReactionAdd, event, { id: discordOwner, bot: false });
-    f.client.emit(Events.MessageReactionRemove, event, { id: discordOwner, bot: false });
-    f.client.emit(Events.MessageReactionAdd, event, { id: '100000000000000099', bot: false });
-    f.client.emit(
-      Events.MessageReactionAdd,
-      { ...event, emoji: { id: 'custom-emoji', name: 'custom' } },
-      { id: discordOwner, bot: false },
-    );
+    let lookups = 0;
+    const lookup = f.client.channels.fetch;
+    f.client.channels.fetch = async (id) => {
+      lookups++;
+      return lookup(id);
+    };
+    f.client.emit(Events.Raw, { op: 0, t: 'MESSAGE_REACTION_ADD', s: 1, d: event });
+    f.client.emit(Events.Raw, { op: 0, t: 'MESSAGE_REACTION_REMOVE', s: 2, d: event });
+    f.client.emit(Events.Raw, {
+      op: 0,
+      t: 'MESSAGE_REACTION_ADD',
+      s: 3,
+      d: { ...event, user_id: '100000000000000099' },
+    });
+    f.client.emit(Events.Raw, {
+      op: 0,
+      t: 'MESSAGE_REACTION_ADD',
+      s: 4,
+      d: { ...event, guild_id: '100000000000000098' },
+    });
+    f.client.emit(Events.Raw, {
+      op: 0,
+      t: 'MESSAGE_REACTION_ADD',
+      s: 5,
+      d: { ...event, emoji: { id: 'custom-emoji', name: 'custom' } },
+    });
+    await new Promise((resolve) => setImmediate(resolve));
     await f.transport.poll!(accept, undefined, react);
+    assert.equal(lookups, 0);
     assert.deepEqual(
       reactions.map((reaction) => reaction.reaction),
       ['👍', null],
@@ -445,7 +467,7 @@ test('Discord reactions accept only owner Unicode reactions and send through the
       channelId: 'discord',
       accountId: discordBot,
       threadId: discordDM,
-      messageId: event.message.id,
+      messageId: event.message_id,
       reaction: '👍',
     });
     assert.equal(result, 'sent');
@@ -456,7 +478,7 @@ test('Discord reactions accept only owner Unicode reactions and send through the
         channelId: 'discord',
         accountId: discordBot,
         threadId: discordDM,
-        messageId: event.message.id,
+        messageId: event.message_id,
         reaction: '👍',
       }),
       /not the owner/,

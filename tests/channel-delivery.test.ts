@@ -12,6 +12,7 @@ import type { ChannelSetupConfiguration } from '../src/ports/channel-settings.ts
 import type {
   ChannelPairingRequest,
   InboundMessage,
+  InboundReaction,
   MessagingTransport,
 } from '../src/ports/messaging.ts';
 import { MessagingConnectionError } from '../src/ports/messaging.ts';
@@ -1789,11 +1790,18 @@ test(
       };
     };
     let tap: { senderId: string; threadId: string; messageId: string } | undefined;
+    let feedback: InboundReaction | undefined;
+    const recorded: { id: string; reaction: string | null }[] = [];
     const acknowledgements: string[] = [];
     const accepted: string[] = [];
     const originalPoll = transport.poll!;
     transport.poll = async (accept, pair, react, approve, interact) => {
       await originalPoll(accept, pair, react, approve, interact);
+      if (feedback) {
+        const current = feedback;
+        feedback = undefined;
+        await react!(current);
+      }
       if (tap) {
         const current = tap;
         tap = undefined;
@@ -1809,6 +1817,9 @@ test(
       }
     };
     const channels = await create({
+      reacted: async (id, reaction) => {
+        recorded.push({ id, reaction });
+      },
       acceptApproval: async (client, input) => {
         accepted.push(input.approvalId);
         await client.query("UPDATE approvals SET status='confirmed' WHERE id=$1", [
@@ -1837,6 +1848,30 @@ test(
     assert.equal(sent[0]!.channelId, 'discord');
     assert.equal(sent[0]!.threadId, 'private-chat');
     assert.deepEqual(sent[0]!.approval, { approve: 'Submit', decline: 'Cancel' });
+    const ownerReaction: InboundReaction = {
+      channelId: 'discord',
+      accountId: 'bot',
+      senderId: '111',
+      messageId: 'discord-1',
+      reaction: '👍',
+    };
+    for (const invalid of [
+      { ...ownerReaction, accountId: 'other-bot' },
+      { ...ownerReaction, senderId: '222' },
+      { ...ownerReaction, messageId: 'another-message' },
+    ]) {
+      feedback = invalid;
+      await channels.drain();
+    }
+    assert.deepEqual(recorded, []);
+    feedback = ownerReaction;
+    await channels.drain();
+    feedback = { ...ownerReaction, reaction: null };
+    await channels.drain();
+    assert.deepEqual(recorded, [
+      { id: messageId, reaction: '👍' },
+      { id: messageId, reaction: null },
+    ]);
     for (const invalid of [
       { senderId: '222', threadId: 'private-chat', messageId: 'discord-1' },
       { senderId: '111', threadId: 'another-chat', messageId: 'discord-1' },

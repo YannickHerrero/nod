@@ -2,6 +2,7 @@ import {
   Client,
   Events,
   GatewayIntentBits,
+  GatewayDispatchEvents,
   Partials,
   ChannelType,
   Routes,
@@ -9,10 +10,8 @@ import {
   ButtonStyle,
   RESTJSONErrorCodes,
   type Message,
-  type MessageReaction,
-  type PartialMessageReaction,
-  type User,
-  type PartialUser,
+  type GatewayMessageReactionAddDispatchData,
+  type GatewayMessageReactionRemoveDispatchData,
   type Interaction,
 } from 'discord.js';
 import type {
@@ -90,7 +89,7 @@ export function createDiscordTransport(options: {
       ? (options.createClient?.() ??
         new Client({
           intents: [GatewayIntentBits.DirectMessages, GatewayIntentBits.DirectMessageReactions],
-          partials: [Partials.Channel, Partials.Message, Partials.Reaction],
+          partials: [Partials.Channel],
           allowedMentions: { parse: [], repliedUser: false },
           rest: { retries: 0, timeout: 15_000 },
         }))
@@ -243,25 +242,24 @@ export function createDiscordTransport(options: {
     });
   }
   async function reaction(
-    event: MessageReaction | PartialMessageReaction,
-    user: User | PartialUser,
+    data: GatewayMessageReactionAddDispatchData | GatewayMessageReactionRemoveDispatchData,
     added: boolean,
   ) {
     if (
-      !authorized(user.id) ||
-      user.bot ||
-      event.message.channel.type !== ChannelType.DM ||
-      event.emoji.id ||
-      !event.emoji.name
+      !authorized(data.user_id) ||
+      data.user_id === client?.user?.id ||
+      data.guild_id ||
+      data.emoji.id ||
+      !data.emoji.name
     )
       return;
     enqueue({
       reaction: {
         channelId: 'discord',
         accountId: options.accountId!,
-        senderId: user.id,
-        messageId: event.message.id,
-        reaction: added ? event.emoji.name : null,
+        senderId: data.user_id,
+        messageId: data.message_id,
+        reaction: added ? data.emoji.name : null,
       },
     });
   }
@@ -345,12 +343,13 @@ export function createDiscordTransport(options: {
       channel.error = failure(error, 'Gateway connection').message;
     });
     client.on(Events.MessageCreate, (event) => handle(() => incoming(event)));
-    client.on(Events.MessageReactionAdd, (event, user) =>
-      handle(() => reaction(event, user, true)),
-    );
-    client.on(Events.MessageReactionRemove, (event, user) =>
-      handle(() => reaction(event, user, false)),
-    );
+    client.on(Events.Raw, (packet) => {
+      if (
+        packet.t === GatewayDispatchEvents.MessageReactionAdd ||
+        packet.t === GatewayDispatchEvents.MessageReactionRemove
+      )
+        handle(() => reaction(packet.d, packet.t === GatewayDispatchEvents.MessageReactionAdd));
+    });
     client.on(Events.InteractionCreate, (event) => handle(() => interaction(event)));
   }
   async function destination(input: { channelId: string; accountId: string; threadId: string }) {
