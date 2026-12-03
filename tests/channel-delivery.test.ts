@@ -1941,6 +1941,11 @@ test(
       messageId: 'provider-1',
       optionIndex: 1,
     };
+    await pool.query("UPDATE channel_outbox SET state='sending' WHERE message_id=$1", [messageId]);
+    tap = valid;
+    await channels.drain();
+    assert.equal(acknowledgements.pop(), 'retry');
+    await pool.query("UPDATE channel_outbox SET state='sent' WHERE message_id=$1", [messageId]);
     for (const invalid of [
       { ...valid, accountId: 'other-bot' },
       { ...valid, senderId: '222' },

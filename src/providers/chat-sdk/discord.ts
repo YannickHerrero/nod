@@ -121,15 +121,14 @@ export function createDiscordTransport(options: {
     );
   }
   async function api(
-    method: 'post' | 'put',
+    method: 'post' | 'put' | 'delete',
     path: `/${string}`,
     data?: Parameters<Client['rest']['post']>[1],
   ) {
+    const signal = data?.signal ? AbortSignal.any([lifetime.signal, data.signal]) : lifetime.signal;
+    signal.throwIfAborted();
     try {
-      return await client!.rest[method](path, {
-        ...data,
-        signal: data?.signal ? AbortSignal.any([lifetime.signal, data.signal]) : lifetime.signal,
-      });
+      return await client!.rest[method](path, { ...data, signal });
     } catch (error) {
       throw failure(error, method === 'post' ? 'delivery' : 'reaction');
     }
@@ -341,6 +340,10 @@ export function createDiscordTransport(options: {
     client.on(Events.Error, (error) => {
       channel.error = failure(error, 'connection').message;
     });
+    client.on(Events.ShardError, (error) => {
+      channel.available = false;
+      channel.error = failure(error, 'Gateway connection').message;
+    });
     client.on(Events.MessageCreate, (event) => handle(() => incoming(event)));
     client.on(Events.MessageReactionAdd, (event, user) =>
       handle(() => reaction(event, user, true)),
@@ -350,9 +353,10 @@ export function createDiscordTransport(options: {
     );
     client.on(Events.InteractionCreate, (event) => handle(() => interaction(event)));
   }
-  async function destination(input: { accountId: string; threadId: string }) {
+  async function destination(input: { channelId: string; accountId: string; threadId: string }) {
     if (
       closed ||
+      input.channelId !== 'discord' ||
       !client ||
       !channel.available ||
       channel.status !== 'configured' ||
@@ -530,7 +534,16 @@ export function createDiscordTransport(options: {
         try {
           const message = await target.messages.fetch(input.messageId);
           for (const reaction of message.reactions.cache.values())
-            if (reaction.me) await reaction.users.remove(client!.user!.id);
+            if (reaction.me)
+              await api(
+                'delete',
+                Routes.channelMessageOwnReaction(
+                  target.id,
+                  input.messageId,
+                  reaction.emoji.identifier,
+                ),
+                { signal: input.signal },
+              );
         } catch (error) {
           throw failure(error, 'reaction removal');
         }
@@ -543,6 +556,7 @@ export function createDiscordTransport(options: {
           input.messageId,
           encodeURIComponent(input.reaction),
         ),
+        { signal: input.signal },
       );
       return 'sent';
     },

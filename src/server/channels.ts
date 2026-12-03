@@ -700,11 +700,11 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
           ).rows[0];
           if (!row || (current && current.id !== row.thread_id) || !active()) return 'unavailable';
           if (channelId === 'discord') {
-            const delivered = await client.query(
-              `SELECT 1 FROM channel_outbox o JOIN channel_inbox i ON i.source_id=o.source_id
+            const delivered = await client.query<{ state: 'sending' | 'sent' }>(
+              `SELECT o.state FROM channel_outbox o JOIN channel_inbox i ON i.source_id=o.source_id
                WHERE o.message_id=$1 AND i.owner_id=$2 AND i.provider=$3 AND i.account_id=$4
-                 AND i.sender_id=$5 AND i.thread_id=$6 AND o.state='sent'
-                 AND $7=ANY(o.provider_message_ids)`,
+                 AND i.sender_id=$5 AND i.thread_id=$6
+                 AND ((o.state='sent' AND $7=ANY(o.provider_message_ids)) OR o.state='sending')`,
               [
                 row.message_id,
                 ownerId,
@@ -716,6 +716,7 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
               ],
             );
             if (!delivered.rowCount) return 'unavailable';
+            if (delivered.rows[0]!.state === 'sending') return 'retry';
           }
           const option = row.options?.[input.optionIndex];
           if (!option) return 'unavailable';

@@ -467,6 +467,33 @@ test('Discord reactions accept only owner Unicode reactions and send through the
   }
 });
 
+test('Discord refuses a reaction cancelled during destination lookup', async () => {
+  const f = discordFixture();
+  const controller = new AbortController();
+  try {
+    await f.transport.poll!(async () => {});
+    const lookup = f.client.channels.fetch;
+    f.client.channels.fetch = async (id) => {
+      controller.abort();
+      return lookup(id);
+    };
+    await assert.rejects(
+      f.transport.react!({
+        channelId: 'discord',
+        accountId: discordBot,
+        threadId: discordDM,
+        messageId: '100000000000000010',
+        reaction: '👍',
+        signal: controller.signal,
+      }),
+      { name: 'AbortError' },
+    );
+    assert.deepEqual(f.calls, []);
+  } finally {
+    await f.transport.close();
+  }
+});
+
 test('Discord closing waits for a pending login and never reopens intake', async () => {
   const f = discordFixture();
   let finish = () => {};
