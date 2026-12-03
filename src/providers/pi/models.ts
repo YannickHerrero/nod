@@ -99,16 +99,43 @@ const routers = {
 const issuer = 'https://auth.openai.com';
 const bifrostPrices = 'https://getbifrost.ai/datasheet';
 const bifrostPriceBytes = 20_000_000;
-const bifrostPriceSchema = z.object({
-  provider: z.string().nullish(),
-  input_cost_per_token: z.number().nonnegative(),
-  output_cost_per_token: z.number().nonnegative(),
-  cache_read_input_token_cost: z.number().nonnegative().nullish(),
-  cache_creation_input_token_cost: z.number().nonnegative().nullish(),
-  supports_vision: z.boolean().nullish(),
-});
+const bifrostTiers = [200_000, 272_000] as const;
+const bifrostRateFields = {
+  input: 'input_cost_per_token',
+  output: 'output_cost_per_token',
+  cacheRead: 'cache_read_input_token_cost',
+  cacheWrite: 'cache_creation_input_token_cost',
+} as const;
+const bifrostPriceSchema = z
+  .object({
+    provider: z.string().nullish(),
+    input_cost_per_token: z.number().nonnegative(),
+    output_cost_per_token: z.number().nonnegative(),
+    supports_vision: z.boolean().nullish(),
+  })
+  .catchall(z.unknown());
 
 type BifrostPrice = z.infer<typeof bifrostPriceSchema>;
+
+const bifrostRate = (value: unknown) => z.number().nonnegative().safeParse(value).data;
+
+function bifrostCost(price: BifrostPrice | undefined) {
+  const rates = (suffix: string, base?: Record<string, number>) =>
+    Object.fromEntries(
+      Object.entries(bifrostRateFields).map(([name, field]) => {
+        const value = bifrostRate(price?.[`${field}${suffix}`]);
+        return [name, value === undefined ? (base?.[name] ?? 0) : value * 1_000_000];
+      }),
+    ) as Record<keyof typeof bifrostRateFields, number>;
+  const cost = rates('');
+  const tiers = bifrostTiers.flatMap((tokens) => {
+    const suffix = `_above_${tokens / 1000}k_tokens`;
+    return bifrostRate(price?.[`input_cost_per_token${suffix}`]) === undefined
+      ? []
+      : [{ ...rates(suffix, cost), inputTokensAbove: tokens }];
+  });
+  return tiers.length ? { ...cost, tiers } : cost;
+}
 
 function bifrostProvider(name: string) {
   if (name.includes('together')) return 'together_ai';
@@ -129,19 +156,22 @@ function bifrostProvider(name: string) {
 function bifrostPriceIndex(sheet: Record<string, unknown>) {
   const prices = Object.entries(sheet).flatMap(([key, value]) => {
     const price = bifrostPriceSchema.safeParse(value).data;
-    return price ? [[key, price] as const] : [];
+    return price ? [[key.toLowerCase(), price] as const] : [];
   });
-  const index = new Map<string, BifrostPrice>(prices);
+  const index = new Map<string, BifrostPrice>();
+  for (const [key, price] of prices) if (!index.has(key)) index.set(key, price);
   for (const [key, price] of prices) {
-    if (!price.provider) continue;
-    const name = key.startsWith(`${price.provider}/`) ? key.slice(price.provider.length + 1) : key;
-    const named = `${bifrostProvider(price.provider)}/${name}`;
+    const provider = price.provider?.toLowerCase();
+    if (!provider) continue;
+    const name = key.startsWith(`${provider}/`) ? key.slice(provider.length + 1) : key;
+    const named = `${bifrostProvider(provider)}/${name}`;
     if (!index.has(named)) index.set(named, price);
   }
   return index;
 }
 
-function bifrostPrice(index: Map<string, BifrostPrice>, id: string) {
+function bifrostPrice(index: Map<string, BifrostPrice>, model: string) {
+  const id = model.toLowerCase();
   const slash = id.indexOf('/');
   return (
     index.get(id) ??
@@ -488,12 +518,7 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
               input: known?.images || price?.supports_vision ? ['text', 'image'] : ['text'],
               contextWindow,
               maxTokens: Math.min(32_768, Math.floor(contextWindow / 2)),
-              cost: {
-                input: (price?.input_cost_per_token ?? 0) * 1_000_000,
-                output: (price?.output_cost_per_token ?? 0) * 1_000_000,
-                cacheRead: (price?.cache_read_input_token_cost ?? 0) * 1_000_000,
-                cacheWrite: (price?.cache_creation_input_token_cost ?? 0) * 1_000_000,
-              },
+              cost: bifrostCost(price),
             } as Model<Api>),
           ];
         }),

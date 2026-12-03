@@ -14036,7 +14036,7 @@ test('compatible servers offer the effort levels they publish for each model', a
   );
 });
 
-test('Bifrost models take prices from the Bifrost price sheet under Bifrost provider names', async () => {
+test('Bifrost models take prices and long-input prices from the Bifrost price sheet under Bifrost names', async () => {
   const price = (provider: string, input: number) => ({
     provider,
     input_cost_per_token: input,
@@ -14050,6 +14050,12 @@ test('Bifrost models take prices from the Bifrost price sheet under Bifrost prov
     'gpt-4o': price('openai', 3e-6),
     'vertex_ai/gemini-4-neon': price('vertex_ai', 4e-6),
     'us.anthropic.claude-fable-5': price('bedrock_mantle', 5e-6),
+    'Azure/GPT-6-Astra': {
+      ...price('Azure', 1e-5),
+      cache_read_input_token_cost: 1e-6,
+      input_cost_per_token_above_272k_tokens: 2e-5,
+      output_cost_per_token_above_272k_tokens: 7.5e-5,
+    },
   };
   const fetch = async (input: string | URL | Request) => {
     const url = new URL(new Request(input).url);
@@ -14063,6 +14069,7 @@ test('Bifrost models take prices from the Bifrost price sheet under Bifrost prov
         'ollama/llama3',
         'vertex/gemini-4-neon',
         'bedrock/us.anthropic.claude-fable-5',
+        'azure/gpt-6-astra',
       ].map((id) => ({ id, context_window: 200000 })),
     });
   };
@@ -14072,6 +14079,14 @@ test('Bifrost models take prices from the Bifrost price sheet under Bifrost prov
       'api_key',
       { type: 'endpoint', url: 'http://127.0.0.1:1/v1', key: 'sk-bf-synthetic' },
     );
+  const models = await catalog();
+  assert.deepEqual(models.find((entry) => entry.choice.id === 'azure/gpt-6-astra')?.spec.cost, {
+    input: 10,
+    output: 50,
+    cacheRead: 1,
+    cacheWrite: 0,
+    tiers: [{ input: 20, output: 75, cacheRead: 1, cacheWrite: 0, inputTokensAbove: 272_000 }],
+  });
   const costs = async () =>
     Object.fromEntries(
       (await catalog()).map((entry) => [
@@ -14086,9 +14101,10 @@ test('Bifrost models take prices from the Bifrost price sheet under Bifrost prov
     'ollama/llama3': [0, false],
     'vertex/gemini-4-neon': [4, true],
     'bedrock/us.anthropic.claude-fable-5': [5, true],
+    'azure/gpt-6-astra': [10, true],
   });
   sheet = '<html>';
-  assert.deepEqual(Object.values(await costs()), Array(6).fill([0, false]));
+  assert.deepEqual(Object.values(await costs()), Array(7).fill([0, false]));
 });
 
 test('new and saved Ollama models keep the effort value the server reads', async (t) => {
