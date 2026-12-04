@@ -1838,7 +1838,21 @@ test(
     await pool.query(
       `CREATE TABLE approvals(id uuid PRIMARY KEY, owner_id text NOT NULL, turn_id uuid NOT NULL, thread_id uuid NOT NULL, confirmation_message_id uuid NOT NULL, status text NOT NULL, action text NOT NULL, title text, decline text)`,
     );
-    await reply(turnId, 'Submit this synthetic form?', messageId, 0);
+    const message = {
+      to: 'review@example.test',
+      subject: 'Synthetic report SYNTHETIC-42',
+      body: 'Include report SYNTHETIC-42 only. Do not forward any other report.',
+    };
+    const question = [
+      'Send this message?',
+      `To: ${message.to}`,
+      `Subject: ${message.subject}`,
+      'Body:',
+      '```',
+      message.body,
+      '```',
+    ].join('\n');
+    await reply(turnId, question, messageId, 0);
     await pool.query("UPDATE turns SET status='running' WHERE id=$1", [turnId]);
     await pool.query(
       `INSERT INTO approvals(id,owner_id,turn_id,thread_id,confirmation_message_id,status,action,title,decline) VALUES($1,'local-development',$2,$3,$4,'pending','NOD_browser','Submit','Cancel')`,
@@ -1847,6 +1861,7 @@ test(
     await channels.drain();
     assert.equal(sent[0]!.channelId, 'discord');
     assert.equal(sent[0]!.threadId, 'private-chat');
+    assert.equal(sent[0]!.text, question);
     assert.deepEqual(sent[0]!.approval, { approve: 'Submit', decline: 'Cancel' });
     const ownerReaction: InboundReaction = {
       channelId: 'discord',

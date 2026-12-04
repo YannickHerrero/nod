@@ -261,13 +261,19 @@ test('Discord acknowledges owner buttons before delivery and retires recorded or
   }
 });
 
-test('Discord preserves delivery IDs, disables mentions, binds destinations and does not retry uncertain sends', async () => {
+test('Discord preserves approval content and delivery IDs, disables mentions, binds destinations and does not retry uncertain sends', async () => {
   const f = discordFixture();
   const input = {
     channelId: 'discord',
     accountId: discordBot,
     threadId: discordDM,
-    text: '@everyone hello',
+    text: [
+      'Send the synthetic report?',
+      'To: review@example.test',
+      'Subject: Synthetic report SYNTHETIC-42',
+      '',
+      'Notify @everyone that only report SYNTHETIC-42 is approved.',
+    ].join('\n'),
     replyToMessageId: '100000000000000009',
   };
   try {
@@ -277,6 +283,7 @@ test('Discord preserves delivery IDs, disables mentions, binds destinations and 
       approval: { approve: 'Approve', decline: 'Cancel' },
     });
     assert.equal(posted.approvalButtons, true);
+    assert.equal(f.calls[0]!.data?.body?.content, input.text);
     assert.deepEqual(f.calls[0]!.data?.body?.allowed_mentions, { parse: [], replied_user: false });
     assert.deepEqual(f.calls[0]!.data?.body?.message_reference, {
       message_id: input.replyToMessageId,
