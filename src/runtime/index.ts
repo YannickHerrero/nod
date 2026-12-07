@@ -42,13 +42,17 @@ import { threadIdentity } from '../ports/thread-identity.ts';
 import {
   compactHistory,
   compactMemory,
+  forgetSentMemory,
+  prepareSentMemory,
   compactOwnerContext,
   firstInstruction,
+  languageInstruction,
   observerInstruction,
   scheduledInstruction,
   ownerContext,
   steeredInstruction,
   systemPrompt,
+  type SentMemoryStore,
 } from './prompt.ts';
 import { untrustedBlock } from '../shared/untrusted.ts';
 import { shorten } from '../shared/text.ts';
@@ -177,6 +181,15 @@ const confirmationNotice = 'The confirmation question is in chat. Wait for the r
 const reportingTools = new Set(['ask_user', 'send_message', 'share_file']);
 const reportingTaskActions = new Set(['finish', 'list', 'stop', 'update']);
 const limitActions = new Set(['usage_get', 'limits_update']);
+const handedOffTools = new Set([
+  ...reportingTools,
+  'create_audio',
+  'memory',
+  'nod',
+  'react_to_message',
+  'skills',
+  'task',
+]);
 const dollars = (value: number) => `$${Number.isInteger(value) ? value : value.toFixed(2)}`;
 const delimitedTools = new Set([
   'read_source',
@@ -322,6 +335,7 @@ export function createAgentRuntime(dependencies: {
 }) {
   const { agent, computer, skills } = dependencies;
   const activeTurns = new Map<string, { abort(): void; done: Promise<void> }>();
+  const sentMemory: SentMemoryStore = new Map();
   let disposed = false;
   let disposal: Promise<void> | undefined;
   const completedDisposals = new Set<string>();
@@ -406,6 +420,8 @@ export function createAgentRuntime(dependencies: {
     let answered = false;
     let lastNote = '';
     let reported = false;
+    let taskRecorded = false;
+    let languageChecked = false;
     let finalDelivered = false;
     let requestRevision = 0;
     let taskStartRevision: number | undefined;
@@ -433,8 +449,24 @@ export function createAgentRuntime(dependencies: {
 
     const coordinator = !context.taskContext && !context.background && !context.proactivity;
     let taskResult = '';
+    let finalText = '';
+    let scheduleObserved = false;
     let screened = false;
     const speaks = !context.proactivity && (!context.background || Boolean(context.taskContext));
+    const isQuietScheduleSignal = (value: string) =>
+      /^\s*`?NO_REPLY`?(?:\b|$)/i.test(value) ||
+      (value.trim().length <= 200 && /\bNO_REPLY\b/i.test(value));
+    const isQuietNudgeReply = (value: string) => {
+      if (isQuietScheduleSignal(value)) return true;
+      const trimmed = value.trim();
+      return (
+        trimmed.length <= 160 &&
+        !/[\r\n]/.test(trimmed) &&
+        /^(?:there\s+(?:is|are)\s+)?(?:nothing(?:\s+(?:new|urgent|notable|important))?\s+to\s+(?:send|report|share|deliver|flag|alert|message|notify)|no\s+(?:new\s+)?(?:updates?|alerts?|changes?|messages?|items?|results?)(?:\s+to\s+(?:send|report|share|deliver))?|stay(?:ing)?\s+(?:quiet|silent)|no\s+(?:message|reply|alert|action)\s+(?:is\s+)?(?:needed|required|necessary)|nothing\s+(?:has\s+)?changed)(?:\s+(?:right\s+now|at\s+this\s+time|this\s+time|today|for\s+now|yet))?[.!]?$/i.test(
+          trimmed,
+        )
+      );
+    };
     const stripToolMarkup = (text: string) =>
       text
         .replace(/<invoke\b[\s\S]*?(?:<\/invoke>|$)/gi, '')
@@ -648,6 +680,32 @@ export function createAgentRuntime(dependencies: {
             );
         }
         if (
+          context.taskContext &&
+          context.currentLanguage &&
+          !languageChecked &&
+          name === 'send_message' &&
+          (params as { intent?: unknown } | null)?.intent === 'final'
+        ) {
+          languageChecked = true;
+          const latest = await context.currentLanguage().catch(() => undefined);
+          if (latest?.owner && latest.owner.at > (context.conversationLanguage?.owner?.at ?? '')) {
+            context.conversationLanguage = latest;
+            throw new Error(
+              `Not sent: the owner wrote again after this task started (${latest.owner.at}): ${JSON.stringify(latest.owner.text)}. Write this message in the language of that latest message unless it is too short to tell, then call send_message again.`,
+            );
+          }
+        }
+        if (
+          coordinator &&
+          !nested &&
+          taskStartRevision === revision &&
+          !owed.length &&
+          !handedOffTools.has(name)
+        )
+          throw new Error(
+            'Not run: this request is already handed to a task, which does this work. Do not repeat it in chat. Start a task for any other request, or end the turn.',
+          );
+        if (
           context.spendingLimitReached &&
           !reportingTools.has(name) &&
           !(name === 'nod' && limitActions.has(String((params as { action?: unknown })?.action)))
@@ -737,6 +795,7 @@ export function createAgentRuntime(dependencies: {
             const delivery = output as ReplyDelivery;
             if (delivery.delivered && revision === requestRevision) finalDelivered = true;
           }
+          if (name === 'task' || name === 'share_file') taskRecorded = true;
           if (
             name === 'send_message' ||
             name === 'create_audio' ||
@@ -1147,6 +1206,7 @@ export function createAgentRuntime(dependencies: {
           manage: async (action: string, args: Record<string, unknown>) => {
             const result = await context.manage(action, args, admissions.getStore()?.admit);
             signal.throwIfAborted();
+            if (action === 'schedule_record_observation') scheduleObserved = true;
             if (action === 'memory_forget' || action === 'memory_control')
               context.memoryBrief = undefined;
             return result;
@@ -1330,7 +1390,7 @@ export function createAgentRuntime(dependencies: {
           children.add(child);
           assertActive();
           await child.prompt(
-            `${currentUserTime(context.timeZone)}\nYou are a subagent doing one part of the owner's request: ${title}\n${instruction}\nBe fast and focused: you have at most ${maxChildSteps} tool steps and ${Math.round(childTimeoutMs / 1000)} seconds. Use web_search, fetch_content or a few targeted browser steps; if a site blocks you or takes more than 2–3 tries, report what you found so far instead of looping. Your working directory is ${childPath}. Write new files there. The shared workspace is ${workspace.path}. Give complete file paths in your answer. Return any question or browser blocker to the parent agent. Do not hand your browser to the owner. Your final answer goes back to the parent agent, so include every result it needs.`,
+            `${currentUserTime(context.timeZone)}\nYou are a subagent doing one part of the owner's request: ${title}\n${instruction}\nBe fast and focused: you have at most ${maxChildSteps} tool steps and ${Math.round(childTimeoutMs / 1000)} seconds. Use web_search, fetch_content or a few targeted browser steps. When fetch_content cannot read a site the task names, open it in the browser before you report; if a site blocks you or takes more than 2–3 tries, report what you found so far instead of looping. Your working directory is ${childPath}. Write new files there. The shared workspace is ${workspace.path}. Give complete file paths in your answer. Return any question or browser blocker to the parent agent. Do not hand your browser to the owner. Your final answer goes back to the parent agent, so include every result it needs.`,
             [],
           );
           const childFailure = childProgress.failure(dependencies.redactError ?? String);
@@ -1468,6 +1528,7 @@ export function createAgentRuntime(dependencies: {
         return files.length ? { files, fallback } : undefined;
       };
       await context.emit('agent_start', 'Main agent', { execution });
+      let compactedDuringTurn = false;
       const opening = agent.open({
         ...execution,
         ...(context.model ? { model: context.model } : {}),
@@ -1499,7 +1560,7 @@ export function createAgentRuntime(dependencies: {
         },
         nextMessages:
           takeMessages &&
-          (async () => {
+          (async (step?: { ending: boolean }) => {
             const budget = { left: imageBudget };
             const messages = [];
             const incoming = await takeMessages();
@@ -1541,10 +1602,21 @@ export function createAgentRuntime(dependencies: {
               );
               void pendingReplies.catch(() => {});
             }
+            const language =
+              step?.ending && !incoming.length ? undefined : await context.currentLanguage?.();
+            if (language?.owner && language.owner.at !== context.conversationLanguage?.owner?.at) {
+              context.conversationLanguage = language;
+              if (!incoming.length)
+                messages.push({ text: instruct(languageInstruction(language)), images: [] });
+            }
             return messages;
           }),
         onEvent: (event) => {
           countUsage(event);
+          if (event.type === 'provider_usage' && event.usage.operation === 'compaction') {
+            compactedDuringTurn = true;
+            forgetSentMemory(sessionId, sentMemory);
+          }
           if (
             finalDelivered &&
             ['message_start', 'text_delta', 'thinking', 'message_end', 'final'].includes(event.type)
@@ -1624,6 +1696,7 @@ export function createAgentRuntime(dependencies: {
             modelError = undefined;
             modelIncomplete = undefined;
             if (context.taskContext) taskResult = event.text;
+            finalText = event.text;
             answered ||= Boolean(event.text.trim());
           }
           if (stopped || !speaks) return;
@@ -1646,6 +1719,17 @@ export function createAgentRuntime(dependencies: {
       const resumed = session.resumed;
       const compact = session.compactContext === true;
       const { images, omitted, analysis } = await inline(context.attachments, context.prompt);
+      const memoryMode =
+        context.proactivity || context.scheduleCache || context.automatic
+          ? 'skip'
+          : resumed
+            ? 'reuse'
+            : 'record';
+      if (compact) forgetSentMemory(sessionId, sentMemory);
+      const preparedMemory =
+        !compact && context.memoryBrief
+          ? prepareSentMemory(sessionId, context.memoryBrief, memoryMode, sentMemory)
+          : undefined;
       const requestContext = compact
         ? {
             ...context,
@@ -1654,7 +1738,12 @@ export function createAgentRuntime(dependencies: {
             tasks: [],
             memoryBrief: context.memoryBrief && compactMemory(context.memoryBrief),
           }
-        : context;
+        : preparedMemory
+          ? {
+              ...context,
+              memoryBrief: preparedMemory.brief,
+            }
+          : context;
       const observer = context.proactivity
         ? observerInstruction(
             requestContext,
@@ -1684,6 +1773,36 @@ export function createAgentRuntime(dependencies: {
             prompt: context.audioCaption ?? context.prompt,
           }
         : requestContext;
+      const paused = () =>
+        `Paused at the ${dollars(context.checkIn!.budgetUsd)} check-in. Reply to keep going.`;
+      const settlePrompt = async () => {
+        await pendingReplies;
+        signal.throwIfAborted();
+        const toolFailure = progress.failure(dependencies.redactError ?? String);
+        if (toolFailure) throw toolFailure;
+        if (modelError)
+          throw Object.assign(
+            new (contextExhausted ? ContextLimitError : ModelRequestError)(
+              `The model request failed: ${(dependencies.redactError ?? String)(modelError)}`,
+            ),
+            { failure: modelFailure },
+          );
+        if (modelIncomplete === 'context' && status === 'succeeded')
+          throw new ContextLimitError(
+            `The model response was cut off because its context is full. Choose a model with a larger context in ${appPages['/settings/models']}.`,
+          );
+        if (modelIncomplete && status === 'succeeded')
+          throw new OutputLimitError(
+            `The model response was cut off at its output limit. Say continue to pick up where it stopped, or choose a model with a larger output limit in ${appPages['/settings/models']}.`,
+          );
+        if (stopped && status === 'succeeded') throw new Error('The turn was stopped.');
+        if (status === 'succeeded' && (context.proactivity ? overBudget() : checkInStopped)) {
+          status = 'waiting_user';
+          waitingFor = 'question';
+          waitingMessage = paused();
+          waitingReplyTo = undefined;
+        }
+      };
       await session!.prompt(
         audio
           ? instruct(firstInstruction(nativeContext, resumed && !compact, omitted, analysis))
@@ -1692,35 +1811,83 @@ export function createAgentRuntime(dependencies: {
         audio,
         audio ? undefined : (observer?.stable ?? scheduled?.stable),
       );
-      await pendingReplies;
-      signal.throwIfAborted();
-      const toolFailure = progress.failure(dependencies.redactError ?? String);
-      if (toolFailure) throw toolFailure;
-      const paused = () =>
-        `Paused at the ${dollars(context.checkIn!.budgetUsd)} check-in. Reply to keep going.`;
-      if (modelError)
-        throw Object.assign(
-          new (contextExhausted ? ContextLimitError : ModelRequestError)(
-            `The model request failed: ${(dependencies.redactError ?? String)(modelError)}`,
-          ),
-          { failure: modelFailure },
-        );
-      if (modelIncomplete === 'context' && status === 'succeeded')
-        throw new ContextLimitError(
-          `The model response was cut off because its context is full. Choose a model with a larger context in ${appPages['/settings/models']}.`,
-        );
-      if (modelIncomplete && status === 'succeeded')
-        throw new OutputLimitError(
-          `The model response was cut off at its output limit. Say continue to pick up where it stopped, or choose a model with a larger output limit in ${appPages['/settings/models']}.`,
-        );
-      if (stopped && status === 'succeeded') throw new Error('The turn was stopped.');
-      if (status === 'succeeded' && (context.proactivity ? overBudget() : checkInStopped)) {
-        status = 'waiting_user';
-        waitingFor = 'question';
-        waitingMessage = paused();
-        waitingReplyTo = undefined;
+      await settlePrompt();
+      if (
+        context.scheduledRun &&
+        !context.proactivity &&
+        !speaks &&
+        status === 'succeeded' &&
+        !stopped &&
+        !reported &&
+        !scheduleObserved
+      ) {
+        const undelivered = finalText.trim();
+        if (undelivered && !isQuietScheduleSignal(undelivered)) {
+          finalText = '';
+          answered = false;
+          let nudgeSucceeded = false;
+          try {
+            await session!.prompt(
+              instruct(
+                'You ended this scheduled run with plain text instead of calling send_message, so nothing was sent to the owner.\nIf this schedule asks for a delivery in every run (such as a briefing, digest, reminder or report) or found an alert, useful result or blocker the owner asked for, call send_message now with the complete message for the owner, or ask_user when blocked on a necessary question. Otherwise—when this is a watch, check-in or background action with nothing to send—reply with NO_REPLY and call no tools.',
+              ),
+              [],
+              undefined,
+              observer?.stable ?? scheduled?.stable,
+            );
+            await settlePrompt();
+            nudgeSucceeded = true;
+          } catch (error) {
+            if (stopped || signal.aborted) throw error;
+            modelError = undefined;
+            modelIncomplete = undefined;
+            contextExhausted = false;
+          }
+          if (status === 'succeeded' && !stopped && !reported && !scheduleObserved) {
+            if (!nudgeSucceeded) await deliverReply(undelivered);
+            else {
+              const retryText = finalText.trim();
+              if (retryText && !isQuietNudgeReply(retryText)) await deliverReply(retryText);
+            }
+          }
+        }
       }
-      if (!context.proactivity && status === 'succeeded' && !answered && !reported && lastNote)
+      if (
+        context.taskContext &&
+        !context.automatic &&
+        !context.scheduledRun &&
+        status === 'succeeded' &&
+        !stopped &&
+        !reported &&
+        !taskRecorded &&
+        !scheduleObserved &&
+        !lastNote &&
+        !finalText.trim()
+      ) {
+        try {
+          await session!.prompt(
+            instruct(
+              'You ended this task without sending anything, so the owner has no result. Call send_message {intent:"final"} now with the result of the task, or with what blocked it and the closest next step. Use ask_user only when blocked on a necessary question.',
+            ),
+            [],
+            undefined,
+          );
+          await settlePrompt();
+        } catch (error) {
+          if (stopped || signal.aborted) throw error;
+          modelError = undefined;
+          modelIncomplete = undefined;
+          contextExhausted = false;
+        }
+      }
+      if (
+        speaks &&
+        !context.proactivity &&
+        status === 'succeeded' &&
+        !answered &&
+        !reported &&
+        lastNote
+      )
         await deliverReply(lastNote);
       const result =
         context.taskContext && taskResult && taskResult.trim() !== lastReply
@@ -1735,6 +1902,7 @@ export function createAgentRuntime(dependencies: {
           : '';
       waitingForUser = status !== 'succeeded';
       completed = true;
+      if (!compactedDuringTurn) preparedMemory?.commit();
       return {
         status,
         ...(result ? { result } : {}),
