@@ -109,7 +109,24 @@ export const analyticsEvent = z.discriminatedUnion('event', [
   z
     .object({
       event: z.literal('model_setup_completed'),
-      properties: z.object({ provider: analyticsModelProvider, model: analyticsModel }).strict(),
+      properties: z
+        .object({
+          provider: analyticsModelProvider,
+          model: analyticsModel,
+          check_failed: z.boolean().optional(),
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('model_check_failed'),
+      properties: z
+        .object({
+          provider: analyticsModelProvider,
+          alternative_offered: z.boolean(),
+        })
+        .strict(),
     })
     .strict(),
   z
@@ -250,7 +267,9 @@ export const analyticsEvent = z.discriminatedUnion('event', [
             ])
             .optional(),
           waiting_reason: z.enum(['question', 'approval', 'credentials']).optional(),
-          failure_reason: z.enum(['spending_limit', 'model', 'offline', 'unknown']).optional(),
+          failure_reason: z
+            .enum(['spending_limit', 'model', 'offline', 'connection_service', 'unknown'])
+            .optional(),
           failure_class: z
             .enum([
               ...serviceFailureReason.exclude(['cancelled']).options,
@@ -307,7 +326,6 @@ export const analyticsEvent = z.discriminatedUnion('event', [
             'model_selection',
             'model_effort',
             'model_route_schedule',
-            'model_route_background',
             'schedule_model',
             'task_model',
           ]),

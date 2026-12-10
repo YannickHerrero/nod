@@ -373,12 +373,6 @@ export function createDiscordTransport(options: {
   }
   return {
     channels: [channel],
-    canDeliverLiteral(input) {
-      return (
-        input.channelId === 'discord' &&
-        discordParts(input.text).some((part) => part.includes(input.literal))
-      );
-    },
     onInput(next) {
       listener = next;
     },

@@ -26,13 +26,15 @@ import {
 } from '../components/icons';
 import { PageTitle } from '../components/page-title';
 import {
+  AlertDialog,
   Button,
-  Dialog,
   DialogContent,
   DialogTitle,
   Loading,
   Notice,
   SearchField,
+  Toggle,
+  ToggleGroup,
 } from '../components/ui';
 import { usePageData } from '../hooks/use-page-data';
 import { api, errorMessage } from '../lib/api';
@@ -187,13 +189,14 @@ export function Artifacts() {
   );
   const [more, setMore] = useState<{
     filter: string;
+    from?: string;
     artifacts: ArtifactEntry[];
     next?: string;
   } | null>(null);
   const current = useRef(filter);
   const removed = useRef(new Set<string>());
   current.current = filter;
-  const loaded = more?.filter === filter ? more : null;
+  const loaded = more?.filter === filter && more.from === data?.next ? more : null;
   const older = loaded?.artifacts ?? [];
   const next = loaded ? loaded.next : data?.next;
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -255,6 +258,7 @@ export function Artifacts() {
       if (current.current !== filter) return;
       setMore({
         filter,
+        from: loaded ? loaded.from : data?.next,
         artifacts: [...older, ...result.artifacts].filter(
           (entry) => !removed.current.has(entry.id),
         ),
@@ -319,26 +323,24 @@ export function Artifacts() {
               {list ? <LayoutGrid size={16} /> : <List size={16} />}
             </Button>
           </div>
-          <div className="artifacts-types" role="group" aria-label="Show one type">
+          <ToggleGroup
+            className="artifacts-types"
+            aria-label="Show one type"
+            value={type ? [type] : []}
+            onValueChange={([value]) => setType(value ?? null)}
+          >
             {artifactTypes.map((item) => {
               const Icon = typeIcons[item];
               return (
-                <button
-                  type="button"
-                  key={item}
-                  className="artifacts-type"
-                  data-type={item}
-                  aria-pressed={type === item}
-                  onClick={() => setType(type === item ? null : item)}
-                >
+                <Toggle key={item} value={item} className="artifacts-type" data-type={item}>
                   <span className="artifacts-type-tile" aria-hidden="true">
                     <Icon size={20} strokeWidth={1.75} />
                   </span>
                   {typeLabels[item]}
-                </button>
+                </Toggle>
               );
             })}
-          </div>
+          </ToggleGroup>
           <div data-analytics-private>
             {error ? (
               <>
@@ -392,13 +394,13 @@ export function Artifacts() {
           </div>
         </div>
       </div>
-      <Dialog
+      <AlertDialog
         open={deleting !== null}
         onOpenChange={(open) => {
           if (!open && !busy) setDeleting(null);
         }}
       >
-        <DialogContent aria-describedby={undefined}>
+        <DialogContent>
           <DialogTitle>Delete {deleting?.title}?</DialogTitle>
           <p className="field-hint">
             Every version is deleted and the artifact is removed from the chat it was made in. This
@@ -414,7 +416,7 @@ export function Artifacts() {
             </Button>
           </div>
         </DialogContent>
-      </Dialog>
+      </AlertDialog>
     </ArtifactWorkspace>
   );
 }

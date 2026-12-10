@@ -33,6 +33,7 @@ import { Button, Loading, Notice } from '../components/ui';
 import { MessageText } from '../components/message';
 import { usePageData } from '../hooks/use-page-data';
 import { captureAnalytics } from '../lib/analytics';
+import { desktopRuntimeAvailable } from '../lib/desktop';
 import { formatDateTime, useDateFormat } from '../lib/date-format';
 import { post, errorMessage } from '../lib/api';
 import { ScheduleRow } from './schedule';
@@ -412,6 +413,15 @@ export function Scheduled({
   const schedules = usePageData<Schedule[]>('/api/schedules');
   const tasks = usePageData<Task[]>('/api/tasks');
   const finished = (tasks.data ?? []).filter(closed);
+  const running = new Set(activity.flatMap((item) => (item.taskId ? [item.taskId] : [])));
+  const open = (tasks.data ?? []).filter(
+    (task) =>
+      !closed(task) &&
+      !(
+        task.messageId &&
+        (task.status === 'queued' || task.status === 'working' || running.has(task.id))
+      ),
+  );
   const upcoming = (schedules.data ?? [])
     .filter((schedule) => schedule.enabled && schedule.nextRun)
     .sort((a, b) => a.nextRun!.localeCompare(b.nextRun!) || a.id.localeCompare(b.id));
@@ -437,9 +447,11 @@ export function Scheduled({
           {!empty && <NewPlan onAsk={onAsk} />}
         </div>
       </header>
-      <p className="schedule-computer-note">
-        Scheduled tasks don't run while your computer is off or asleep.
-      </p>
+      {desktopRuntimeAvailable() && (
+        <p className="schedule-computer-note">
+          Scheduled tasks don't run while your computer is off or asleep.
+        </p>
+      )}
       {schedules.error && (
         <LoadError
           what="schedules"
@@ -507,6 +519,13 @@ export function Scheduled({
             </details>
           )}
         </>
+      )}
+      {open.length > 0 && (
+        <div className="saved-plan-list open-task-list">
+          {open.map((task) => (
+            <TaskCard key={task.id} task={task} />
+          ))}
+        </div>
       )}
       {finished.length > 0 && (
         <details className="schedule-inactive">

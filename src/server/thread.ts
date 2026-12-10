@@ -53,7 +53,7 @@ import {
   replyFileReferences,
   type ArtifactService,
 } from './artifacts.ts';
-import type { SpeechService } from './speech.ts';
+import { SpeechLanguageError, type SpeechService } from './speech.ts';
 import type { GeneratedAudio } from '../ports/speech.ts';
 import type { PreviewImage } from '../ports/link-preview.ts';
 import type { Artifact, MessageReaction, SpeechReplyMode } from '../shared/contracts.ts';
@@ -114,7 +114,7 @@ const rasterTypes = new Set([
 export const boss = new PgBoss({
   connectionString: databaseUrl,
   schema: process.env.PGBOSS_SCHEMA || 'pgboss',
-  max: Math.min(10, Math.max(2, poolSize(process.env.DATABASE_POOL_MAX, 12))),
+  max: Math.min(4, Math.max(2, poolSize(process.env.DATABASE_POOL_MAX, 6))),
 });
 async function cardPictures(
   presentation: Presentation | undefined,
@@ -1244,7 +1244,10 @@ export async function cancelTurns(
     ids: current.rows.map((row) => row.id as string),
     browsers: [
       ...new Set(
-        current.rows.map((row) => row.session_id as string).filter((id) => id !== threadId),
+        [
+          ...current.rows.map((row) => row.session_id as string),
+          ...tasks.map((task) => task.sessionId),
+        ].filter((id) => id !== threadId),
       ),
     ],
   };
@@ -1552,6 +1555,27 @@ export async function resumeAfterHandoff(turnId: string) {
   return resumed;
 }
 
+export function stagedUploadName(id: string, fileName: string): string {
+  const rawBase = basename(Buffer.from(fileName, 'utf8').toString('utf8').replace(/\\/g, '/'))
+    .replace(/\0/g, '')
+    .trim();
+  const safeBase = !rawBase || rawBase === '.' || rawBase === '..' ? 'file' : rawBase;
+  const dot = safeBase.lastIndexOf('.');
+  const candidateExt = dot > 0 ? safeBase.slice(dot) : '';
+  const ext = candidateExt && Buffer.byteLength(candidateExt) <= 32 ? candidateExt : '';
+  const stem = ext ? safeBase.slice(0, dot) : safeBase;
+  const budget = Math.max(16, 200 - Buffer.byteLength(ext));
+  let trimmed = '';
+  let used = 0;
+  for (const ch of stem) {
+    const size = Buffer.byteLength(ch);
+    if (used + size > budget) break;
+    trimmed += ch;
+    used += size;
+  }
+  return `${id}-${trimmed || 'file'}${ext}`;
+}
+
 export function resumeAfterConnection(turnId: string, service: string) {
   return resumeTurn(
     turnId,
@@ -1619,6 +1643,8 @@ function interruption(paused: boolean, desktop: boolean | undefined) {
       }
     : { reason: 'It stopped partway because Nod was paused for more than a minute' };
 }
+
+const runtimeLimitCause = { reason: 'It reached the 30-minute limit for one run and was stopped' };
 
 const offlineCause =
   /\(transport cause: (ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN)\)\s*\[request phase: [^\]]*\]$/;
@@ -1752,7 +1778,7 @@ async function failTurn(
     type,
   }: {
     next?: string;
-    failure?: 'model' | 'offline' | 'unknown';
+    failure?: 'model' | 'offline' | 'connection_service' | 'unknown';
     contextExhausted?: boolean;
     cause?: Pick<ScheduleRunPresentation, 'reason' | 'code' | 'link'>;
     onlyExpired?: boolean;
@@ -2366,7 +2392,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
     'failed';
   let waitingReason: 'question' | 'approval' | 'credentials' | undefined;
   let limited = false;
-  let failure: 'model' | 'offline' | 'unknown' = 'unknown';
+  let failure: 'model' | 'offline' | 'connection_service' | 'unknown' = 'unknown';
   let modelFailure: ModelFailure = { kind: 'unknown' };
   let modelOutput = false;
   let settledTurn = false;
@@ -2682,7 +2708,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
       operation?: AbortSignal,
     ) => {
       operation?.throwIfAborted();
-      const name = `${id}-${basename(fileName)}`;
+      const name = stagedUploadName(id, fileName);
       if (dependencies.writeArtifact)
         await dependencies.writeArtifact(threadId, name, bytes, operation);
       else
@@ -3246,7 +3272,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
       },
       publishBrowserFile: attachFile,
     });
-    if (!['succeeded', 'waiting_credentials', 'waiting_user'].includes(result.status))
+    if (!['succeeded', 'failed', 'waiting_credentials', 'waiting_user'].includes(result.status))
       throw new Error('Invalid turn result.');
     if (taskContext && result.status === 'succeeded' && result.result)
       await post(result.result, shared.splice(0));
@@ -3337,7 +3363,8 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
         }
       } catch (error) {
         signal.throwIfAborted();
-        logFailure('speech_reply_failed', error, { threadId, turnId });
+        if (!(error instanceof SpeechLanguageError))
+          logFailure('speech_reply_failed', error, { threadId, turnId });
       }
     }
     const questionCleanup: Array<() => Promise<void>> = [];
@@ -3346,6 +3373,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
       afterRollback(client, () => {
         questionRolledBack = true;
       });
+      if (result.status === 'failed') return;
       if (result.status === 'succeeded') {
         await cardInteractions.fulfillSession(client, turn.session_id);
         if (!(await finishTurn(client, turnId, 'succeeded'))) return;
@@ -3428,11 +3456,31 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
         turnId,
         dependencies.present,
         'This turn reached its 30-minute runtime limit and was stopped.',
-        { expected: true, failure: 'unknown' },
+        { expected: true, failure: 'unknown', cause: runtimeLimitCause },
       );
       return;
     }
     settledTurn = true;
+    if (result.status === 'failed' && !signal.aborted) {
+      outcome = 'failed';
+      failure = 'connection_service';
+      await failTurn(
+        turnId,
+        dependencies.present,
+        result.error ?? 'The connection service refused a scheduled app read.',
+        {
+          expected: true,
+          failure,
+          cause: {
+            reason: (result.error ?? 'The connection service refused a scheduled app read.').slice(
+              0,
+              2_000,
+            ),
+          },
+        },
+      );
+      return;
+    }
     outcome = signal.aborted ? 'cancelled' : result.status;
     if (outcome === 'waiting_credentials') waitingReason = 'credentials';
     else if (outcome === 'waiting_user') waitingReason = result.waitingFor ?? 'question';
@@ -3449,7 +3497,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
           turnId,
           dependencies.present,
           'This turn reached its 30-minute runtime limit and was stopped.',
-          { expected: true, failure: 'unknown' },
+          { expected: true, failure: 'unknown', cause: runtimeLimitCause },
         );
         return;
       }
@@ -3506,7 +3554,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
       const retryableReadOnly =
         (failure === 'offline' ||
           (failure === 'model' &&
-            ['rate_limited', 'timeout', 'unavailable', 'unknown'].includes(modelFailure.kind))) &&
+            ['rate_limited', 'timeout', 'unavailable'].includes(modelFailure.kind))) &&
         !replyCommitted &&
         !taskStarted &&
         ownerMessageIds.length <= 1 &&
@@ -3514,7 +3562,15 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
         !(error instanceof OutputLimitError) &&
         !modelOutput &&
         Number(turn.retry_count ?? 0) < maxReadOnlyRetries;
-      if (retryableReadOnly) {
+      if (
+        retryableReadOnly &&
+        !(
+          turn.source_id &&
+          (await Promise.resolve()
+            .then(() => dependencies.skipTurn?.(turn.source_id!))
+            .catch(() => true))
+        )
+      ) {
         const requeued = await transaction(async (client) => {
           if ((await lockThread(client)).id !== threadId) return false;
           const safe = await client.query<{ id: string }>(
